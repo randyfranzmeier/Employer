@@ -2,6 +2,8 @@ import express, { type Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
+import { setupCors, securityHeaders, configureBodyParser } from "./middleware/security";
+import { AppError, ErrorCode, logError, createErrorResponse } from "./utils/errors";
 
 const app = express();
 const httpServer = createServer(app);
@@ -12,15 +14,12 @@ declare module "http" {
   }
 }
 
-app.use(
-  express.json({
-    verify: (req, _res, buf) => {
-      req.rawBody = buf;
-    },
-  }),
-);
+// Security middleware
+app.use(setupCors());
+app.use(securityHeaders);
 
-app.use(express.urlencoded({ extended: false }));
+// Body parser with size limits
+configureBodyParser(app);
 
 export function log(message: string, source = "express") {
   const formattedTime = new Date().toLocaleTimeString("en-US", {
@@ -62,17 +61,18 @@ app.use((req, res, next) => {
 (async () => {
   await registerRoutes(httpServer, app);
 
-  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
-    const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
-    console.error("Internal Server Error:", err);
-
+  // Global error handler (catches errors from routes)
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       return next(err);
     }
 
-    return res.status(status).json({ message });
+    logError(err);
+    const errorResponse = createErrorResponse(err);
+    const statusCode = err instanceof AppError ? err.statusCode : 
+                      (err as any)?.status || (err as any)?.statusCode || 500;
+
+    return res.status(statusCode).json(errorResponse);
   });
 
   // importantly only setup vite in development and after
