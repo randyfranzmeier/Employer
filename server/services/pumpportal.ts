@@ -1,9 +1,12 @@
 import type { CreatorRewardsInfo } from "@shared/schema";
+import { apiCall, fetchWithRetry } from "../utils/api-wrapper";
+import { AppError, ErrorCode } from "../utils/errors";
 
 // PumpPortal Creator Fee API integration
 // https://pumpportal.fun/creator-fee/
 
 const PUMPPORTAL_API_BASE = "https://pumpportal.fun/api";
+const API_TIMEOUT = 10000; // 10 seconds
 
 /**
  * Fetch creator rewards balance from PumpPortal
@@ -14,36 +17,47 @@ export async function getCreatorRewards(
   walletAddress: string
 ): Promise<CreatorRewardsInfo | null> {
   try {
-    // PumpPortal API call to get creator rewards
-    // The actual endpoint may vary - check PumpPortal documentation
-    const response = await fetch(
-      `${PUMPPORTAL_API_BASE}/creator-rewards/${walletAddress}`,
+    const data = await apiCall<{
+      balance?: number;
+      claimable?: number;
+    }>(
+      `${PUMPPORTAL_API_BASE}/creator-rewards/${encodeURIComponent(walletAddress)}`,
       {
         method: "GET",
         headers: {
           "Content-Type": "application/json",
         },
+      },
+      {
+        timeout: API_TIMEOUT,
+        maxRetries: 2,
+        retryOn: (error) => {
+          // Retry on network errors or 5xx status codes
+          return error instanceof Error && 
+            (error.message.includes('timeout') || error.message.includes('500'));
+        },
       }
     );
 
-    if (!response.ok) {
-      // If API doesn't exist or returns error, return mock data for development
-      console.warn(`PumpPortal API returned ${response.status}, using simulated data`);
-      return getSimulatedRewards(walletAddress);
-    }
-
-    const data = await response.json();
-
     return {
       walletAddress,
-      balanceSol: data.balance || 0,
-      claimableRewards: data.claimable || 0,
+      balanceSol: data?.balance || 0,
+      claimableRewards: data?.claimable || 0,
       lastUpdated: new Date(),
     };
   } catch (error) {
-    console.error("PumpPortal API error:", error);
-    // Return simulated data for development/testing
-    return getSimulatedRewards(walletAddress);
+    // If API doesn't exist or returns error, return mock data for development
+    if (process.env.NODE_ENV === 'development') {
+      console.warn(`PumpPortal API error: ${error instanceof Error ? error.message : 'Unknown error'}, using simulated data`);
+      return getSimulatedRewards(walletAddress);
+    }
+    
+    // In production, throw the error
+    throw new AppError(
+      ErrorCode.EXTERNAL_SERVICE_ERROR,
+      `Failed to fetch creator rewards: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      503
+    );
   }
 }
 
@@ -61,7 +75,10 @@ export async function claimCreatorRewards(
   try {
     // Note: Claiming typically requires wallet signing on the frontend
     // This endpoint would initiate the claim process
-    const response = await fetch(
+    const data = await apiCall<{
+      signature?: string;
+      amount?: number;
+    }>(
       `${PUMPPORTAL_API_BASE}/creator-rewards/claim`,
       {
         method: "POST",
@@ -69,28 +86,24 @@ export async function claimCreatorRewards(
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ walletAddress }),
+      },
+      {
+        timeout: API_TIMEOUT,
+        maxRetries: 2,
       }
     );
 
-    if (!response.ok) {
-      return {
-        success: false,
-        error: `Failed to claim rewards: ${response.status}`,
-      };
-    }
-
-    const data = await response.json();
-
     return {
       success: true,
-      transactionSignature: data.signature,
-      amountClaimed: data.amount,
+      transactionSignature: data?.signature,
+      amountClaimed: data?.amount,
     };
   } catch (error) {
-    console.error("Claim rewards error:", error);
+    const errorMessage = error instanceof Error ? error.message : "Unknown error";
+    console.error("Claim rewards error:", errorMessage);
     return {
       success: false,
-      error: error instanceof Error ? error.message : "Unknown error",
+      error: errorMessage,
     };
   }
 }
@@ -118,10 +131,16 @@ function getSimulatedRewards(walletAddress: string): CreatorRewardsInfo {
  */
 export async function checkPumpPortalHealth(): Promise<boolean> {
   try {
-    const response = await fetch(`${PUMPPORTAL_API_BASE}/health`, {
-      method: "GET",
-      signal: AbortSignal.timeout(5000),
-    });
+    const response = await fetchWithRetry(
+      `${PUMPPORTAL_API_BASE}/health`,
+      {
+        method: "GET",
+      },
+      {
+        timeout: 5000,
+        maxRetries: 1,
+      }
+    );
     return response.ok;
   } catch {
     return false;
@@ -138,21 +157,24 @@ export async function getTokenInfo(tokenMint: string): Promise<{
   holders: number;
 } | null> {
   try {
-    const response = await fetch(
-      `${PUMPPORTAL_API_BASE}/token/${tokenMint}`,
+    return await apiCall<{
+      name: string;
+      symbol: string;
+      totalSupply: number;
+      holders: number;
+    }>(
+      `${PUMPPORTAL_API_BASE}/token/${encodeURIComponent(tokenMint)}`,
       {
         method: "GET",
         headers: {
           "Content-Type": "application/json",
         },
+      },
+      {
+        timeout: API_TIMEOUT,
+        maxRetries: 2,
       }
     );
-
-    if (!response.ok) {
-      return null;
-    }
-
-    return await response.json();
   } catch (error) {
     console.error("Token info error:", error);
     return null;
