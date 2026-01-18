@@ -1,13 +1,18 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { VerificationResult, Task } from "@shared/schema";
+import { withRetry } from "../utils/api-wrapper";
+import { AppError, ErrorCode } from "../utils/errors";
 
 // Claude API service for task verification
 // Uses multimodal capabilities to verify proofs
 
 const DEFAULT_MODEL = "claude-sonnet-4-20250514";
+const API_TIMEOUT = 60000; // 60 seconds for AI processing
+const MAX_RETRIES = 2; // TODO verify this number
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
+  timeout: API_TIMEOUT,
 });
 
 /**
@@ -88,17 +93,28 @@ Proof Description: ${proofDescription || "No description provided"}
 Analyze if this text proof satisfies the task requirements.`;
     }
 
-    const response = await anthropic.messages.create({
-      model: DEFAULT_MODEL,
-      max_tokens: 1024,
-      system: systemPrompt,
-      messages: [
-        {
-          role: "user",
-          content: messageContent,
+    const response = await withRetry(
+      () => anthropic.messages.create({
+        model: DEFAULT_MODEL,
+        max_tokens: 1024,
+        system: systemPrompt,
+        messages: [
+          {
+            role: "user",
+            content: messageContent,
+          },
+        ],
+      }),
+      {
+        timeout: API_TIMEOUT,
+        maxRetries: MAX_RETRIES,
+        retryOn: (error) => {
+          // Retry on network errors or rate limits
+          return error instanceof Error && 
+            (error.message.includes('rate') || error.message.includes('timeout') || error.message.includes('network'));
         },
-      ],
-    });
+      }
+    );
 
     // Parse the JSON response
     const textContent = response.content.find((block) => block.type === "text");
@@ -168,16 +184,22 @@ For each task, provide:
 Respond with a JSON array of tasks.`;
 
   try {
-    const response = await anthropic.messages.create({
-      model: DEFAULT_MODEL,
-      max_tokens: 2048,
-      messages: [
-        {
-          role: "user",
-          content: prompt,
-        },
-      ],
-    });
+    const response = await withRetry(
+      () => anthropic.messages.create({
+        model: DEFAULT_MODEL,
+        max_tokens: 2048,
+        messages: [
+          {
+            role: "user",
+            content: prompt,
+          },
+        ],
+      }),
+      {
+        timeout: API_TIMEOUT,
+        maxRetries: MAX_RETRIES,
+      }
+    );
 
     const textContent = response.content.find((block) => block.type === "text");
     if (!textContent || textContent.type !== "text") {
@@ -223,11 +245,17 @@ Provide:
 Respond with JSON: { "recommendation": "...", "suggestedActions": [...], "healthScore": number }`;
 
   try {
-    const response = await anthropic.messages.create({
-      model: DEFAULT_MODEL,
-      max_tokens: 512,
-      messages: [{ role: "user", content: prompt }],
-    });
+    const response = await withRetry(
+      () => anthropic.messages.create({
+        model: DEFAULT_MODEL,
+        max_tokens: 512,
+        messages: [{ role: "user", content: prompt }],
+      }),
+      {
+        timeout: API_TIMEOUT,
+        maxRetries: MAX_RETRIES,
+      }
+    );
 
     const textContent = response.content.find((block) => block.type === "text");
     if (!textContent || textContent.type !== "text") {
