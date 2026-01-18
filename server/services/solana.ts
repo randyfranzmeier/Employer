@@ -9,6 +9,8 @@ import {
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import type { TransactionResult } from "@shared/schema";
+import { withRetry } from "../utils/api-wrapper";
+import { AppError, ErrorCode } from "../utils/errors";
 
 // Solana RPC endpoints
 const MAINNET_RPC = "https://api.mainnet-beta.solana.com";
@@ -18,7 +20,14 @@ const DEVNET_RPC = "https://api.devnet.solana.com";
 const isProduction = process.env.NODE_ENV === "production";
 const RPC_ENDPOINT = isProduction ? MAINNET_RPC : DEVNET_RPC;
 
-const connection = new Connection(RPC_ENDPOINT, "confirmed");
+// Connection with timeout and commitment level
+const connection = new Connection(RPC_ENDPOINT, {
+  commitment: "confirmed",
+  confirmTransactionInitialTimeout: 60000, // 60 seconds
+});
+
+const RPC_TIMEOUT = 30000; // 30 seconds for RPC calls
+const MAX_RETRIES = 3;
 
 /**
  * Get or create employer wallet from environment
@@ -43,13 +52,37 @@ export function getEmployerWallet(): Keypair | null {
  * Get SOL balance for a wallet address
  */
 export async function getBalance(walletAddress: string): Promise<number> {
+  if (!isValidWalletAddress(walletAddress)) {
+    throw new AppError(
+      ErrorCode.VALIDATION_ERROR,
+      "Invalid wallet address",
+      400
+    );
+  }
+
   try {
     const publicKey = new PublicKey(walletAddress);
-    const balance = await connection.getBalance(publicKey);
+    const balance = await withRetry(
+      () => connection.getBalance(publicKey),
+      {
+        timeout: RPC_TIMEOUT,
+        maxRetries: MAX_RETRIES,
+        retryOn: (error) => {
+          // Retry on network errors or RPC timeouts
+          return error instanceof Error && 
+            (error.message.includes('timeout') || error.message.includes('network'));
+        },
+      }
+    );
     return balance / LAMPORTS_PER_SOL;
   } catch (error) {
-    console.error("Error getting balance:", error);
-    return 0;
+    // For network/RPC errors, throw AppError
+    // Caller can catch and handle gracefully (e.g., default to 0)
+    throw new AppError(
+      ErrorCode.EXTERNAL_SERVICE_ERROR,
+      `Failed to get balance for wallet ${walletAddress}: ${error instanceof Error ? error.message : "Unknown error"}`,
+      503
+    );
   }
 }
 
@@ -75,18 +108,29 @@ export async function sendPayment(
   try {
     // Validate recipient address
     if (!isValidWalletAddress(toAddress)) {
-      return {
-        success: false,
-        error: "Invalid recipient wallet address",
-      };
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        "Invalid recipient wallet address",
+        400
+      );
     }
 
     const employerWallet = getEmployerWallet();
     if (!employerWallet) {
-      return {
-        success: false,
-        error: "Employer wallet not configured",
-      };
+      throw new AppError(
+        ErrorCode.EXTERNAL_SERVICE_ERROR,
+        "Employer wallet not configured",
+        503
+      );
+    }
+
+    // Validate amount
+    if (amountSol <= 0 || isNaN(amountSol)) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        "Invalid payment amount",
+        400
+      );
     }
 
     const toPublicKey = new PublicKey(toAddress);
@@ -95,10 +139,11 @@ export async function sendPayment(
     // Check employer balance
     const balance = await connection.getBalance(employerWallet.publicKey);
     if (balance < lamports) {
-      return {
-        success: false,
-        error: `Insufficient balance. Have ${balance / LAMPORTS_PER_SOL} SOL, need ${amountSol} SOL`,
-      };
+      throw new AppError(
+        ErrorCode.INSUFFICIENT_BALANCE,
+        `Insufficient balance. Have ${balance / LAMPORTS_PER_SOL} SOL, need ${amountSol} SOL`,
+        400
+      );
     }
 
     // Create and send transaction
@@ -110,9 +155,27 @@ export async function sendPayment(
       })
     );
 
-    const signature = await sendAndConfirmTransaction(connection, transaction, [
-      employerWallet,
-    ]);
+    // Wrap transaction sending with retry logic
+    const signature = await withRetry(
+      () => sendAndConfirmTransaction(connection, transaction, [employerWallet], {
+        commitment: "confirmed",
+        maxRetries: 3,
+      }),
+      {
+        timeout: RPC_TIMEOUT * 2, // Longer timeout for transactions
+        maxRetries: MAX_RETRIES,
+        retryOn: (error) => {
+          // Retry on network errors or transaction failures (but not insufficient funds)
+          if (error instanceof Error) {
+            const msg = error.message.toLowerCase();
+            return msg.includes('timeout') || 
+                   msg.includes('network') || 
+                   (msg.includes('transaction') && !msg.includes('insufficient'));
+          }
+          return false;
+        },
+      }
+    );
 
     console.log(`Payment sent: ${amountSol} SOL to ${toAddress}, signature: ${signature}`);
 
@@ -121,11 +184,22 @@ export async function sendPayment(
       signature,
     };
   } catch (error) {
-    console.error("Payment error:", error);
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : "Unknown payment error",
-    };
+    // If it's already an AppError, preserve it but convert to TransactionResult format
+    if (error instanceof AppError) {
+      return {
+        success: false,
+        error: error.message,
+      };
+    }
+
+    // For other errors, log and return formatted error
+    const errorMessage = error instanceof Error ? error.message : "Unknown payment error";
+    throw new AppError(
+      ErrorCode.PAYMENT_FAILED,
+      `Payment failed: ${errorMessage}`,
+      500,
+      { toAddress, amountSol }
+    );
   }
 }
 
@@ -141,17 +215,48 @@ export async function getRecentTransactions(
   status: string;
 }>> {
   try {
+    if (!isValidWalletAddress(walletAddress)) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        "Invalid wallet address",
+        400
+      );
+    }
+
+    if (limit <= 0 || limit > 100) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        "Limit must be between 1 and 100",
+        400
+      );
+    }
+
     const publicKey = new PublicKey(walletAddress);
-    const signatures = await connection.getSignaturesForAddress(publicKey, { limit });
+    const signatures = await withRetry(
+      () => connection.getSignaturesForAddress(publicKey, { limit }),
+      {
+        timeout: RPC_TIMEOUT,
+        maxRetries: MAX_RETRIES,
+      }
+    );
 
     return signatures.map((sig) => ({
       signature: sig.signature,
-      timestamp: sig.blockTime,
+      timestamp: sig.blockTime ?? null,
       status: sig.err ? "failed" : "success",
     }));
   } catch (error) {
-    console.error("Error fetching transactions:", error);
-    return [];
+    // If it's a validation error, throw it
+    if (error instanceof AppError && error.code === ErrorCode.VALIDATION_ERROR) {
+      throw error;
+    }
+
+    // For other errors, throw AppError for proper error handling
+    throw new AppError(
+      ErrorCode.EXTERNAL_SERVICE_ERROR,
+      `Failed to fetch transactions: ${error instanceof Error ? error.message : "Unknown error"}`,
+      503
+    );
   }
 }
 
@@ -165,9 +270,23 @@ export async function verifyTransaction(signature: string): Promise<{
   to?: string;
 }> {
   try {
-    const tx = await connection.getTransaction(signature, {
-      maxSupportedTransactionVersion: 0,
-    });
+    if (!signature || signature.trim().length < 64) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        "Invalid transaction signature format",
+        400
+      );
+    }
+
+    const tx = await withRetry(
+      () => connection.getTransaction(signature, {
+        maxSupportedTransactionVersion: 0,
+      }),
+      {
+        timeout: RPC_TIMEOUT,
+        maxRetries: MAX_RETRIES,
+      }
+    );
 
     if (!tx) {
       return { confirmed: false };
@@ -196,8 +315,18 @@ export async function verifyTransaction(signature: string): Promise<{
 
     return { confirmed: true };
   } catch (error) {
-    console.error("Error verifying transaction:", error);
-    return { confirmed: false };
+    // If it's a validation error, throw it
+    if (error instanceof AppError && error.code === ErrorCode.VALIDATION_ERROR) {
+      throw error;
+    }
+
+    // For RPC/network errors, log and return unconfirmed
+    // This allows verification endpoint to return gracefully
+    throw new AppError(
+      ErrorCode.EXTERNAL_SERVICE_ERROR,
+      `Failed to verify transaction: ${error instanceof Error ? error.message : "Unknown error"}`,
+      503
+    );
   }
 }
 
