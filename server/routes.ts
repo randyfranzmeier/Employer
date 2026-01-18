@@ -10,8 +10,11 @@ import {
   PaymentStatus,
 } from "@shared/schema";
 import { verifySubmission, generateTasks, analyzeBudget } from "./services/claude";
-import { sendPayment, getBalance, isValidWalletAddress, getEmployerAddress, getConnectionInfo, verifyTransaction } from "./services/solana";
+import { sendPayment, getBalance, getEmployerAddress, getConnectionInfo, verifyTransaction } from "./services/solana";
 import { getCreatorRewards, claimCreatorRewards, checkPumpPortalHealth } from "./services/pumpportal";
+import { asyncHandler, AppError, ErrorCode, createErrorResponse, logError } from "./utils/errors";
+import { validateInput, validateUsername, validatePassword, validateWalletAddress, validateSolAmount, validateId, sanitizeString } from "./utils/validation";
+import { rateLimit } from "./middleware/rate-limit";
 
 // Maximum payment amount per transaction (in SOL)
 const MAX_PAYMENT_AMOUNT_SOL = 10;
@@ -26,8 +29,11 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
     return res.status(503).json({ error: "Admin API not configured" });
   }
 
-  if (apiKey !== adminKey) {
-    return res.status(401).json({ error: "Unauthorized - invalid API key" });
+  if (!apiKey || apiKey !== adminKey) {
+    return res.status(401).json({ 
+      error: "Unauthorized - invalid API key",
+      code: ErrorCode.UNAUTHORIZED 
+    });
   }
 
   next();
@@ -48,7 +54,7 @@ export async function registerRoutes(
 ): Promise<Server> {
   // ============== Health & Status ==============
 
-  app.get("/api/health", async (_req: Request, res: Response) => {
+  app.get("/api/health", rateLimit("read"), asyncHandler(async (_req: Request, res: Response) => {
     const employerAddress = getEmployerAddress();
     const connectionInfo = getConnectionInfo();
     const pumpPortalHealthy = await checkPumpPortalHealth();
@@ -67,84 +73,77 @@ export async function registerRoutes(
         adminApi: !!process.env.ADMIN_API_KEY,
       },
     });
-  });
+  }));
 
   // ============== Users/Workers ==============
 
-  app.post("/api/users", async (req: Request, res: Response) => {
-    try {
-      const { username, password, walletAddress } = req.body;
+  app.post("/api/users", rateLimit("write"), asyncHandler(async (req: Request, res: Response) => {
+    const { username, password, walletAddress } = req.body;
 
-      if (!username || !password) {
-        return res.status(400).json({ error: "Username and password required" });
-      }
-
-      if (password.length < 6) {
-        return res.status(400).json({ error: "Password must be at least 6 characters" });
-      }
-
-      if (walletAddress && !isValidWalletAddress(walletAddress)) {
-        return res.status(400).json({ error: "Invalid wallet address" });
-      }
-
-      const existing = await storage.getUserByUsername(username);
-      if (existing) {
-        return res.status(409).json({ error: "Username already exists" });
-      }
-
-      // Hash password before storing
-      const hashedPassword = await bcrypt.hash(password, 10);
-      const user = await storage.createUser({ username, password: hashedPassword, walletAddress });
-
-      // Never return password hash
-      res.status(201).json({
-        id: user.id,
-        username: user.username,
-        walletAddress: user.walletAddress,
-      });
-    } catch (error) {
-      console.error("Create user error:", error);
-      res.status(500).json({ error: "Failed to create user" });
+    if (!username || !password) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, "Username and password required", 400);
     }
-  });
+
+    const sanitizedUsername = validateUsername(username);
+    const validatedPassword = validatePassword(password);
+    const sanitizedWalletAddress = walletAddress ? validateWalletAddress(walletAddress) : undefined;
+
+    const existing = await storage.getUserByUsername(sanitizedUsername);
+    if (existing) {
+      throw new AppError(ErrorCode.CONFLICT, "Username already exists", 409);
+    }
+
+    // Hash password before storing
+    const hashedPassword = await bcrypt.hash(validatedPassword, 10);
+    const user = await storage.createUser({ 
+      username: sanitizedUsername, 
+      password: hashedPassword, 
+      walletAddress: sanitizedWalletAddress 
+    });
+
+    // Never return password hash
+    res.status(201).json({
+      id: user.id,
+      username: user.username,
+      walletAddress: user.walletAddress,
+    });
+  }));
 
   // Worker login
-  app.post("/api/users/login", async (req: Request, res: Response) => {
-    try {
-      const { username, password } = req.body;
+  app.post("/api/users/login", rateLimit("auth"), asyncHandler(async (req: Request, res: Response) => {
+    const { username, password } = req.body;
 
-      if (!username || !password) {
-        return res.status(400).json({ error: "Username and password required" });
-      }
-
-      const user = await storage.getUserByUsername(username);
-      if (!user) {
-        return res.status(401).json({ error: "Invalid credentials" });
-      }
-
-      const validPassword = await bcrypt.compare(password, user.password);
-      if (!validPassword) {
-        return res.status(401).json({ error: "Invalid credentials" });
-      }
-
-      // Return user data without password
-      res.json({
-        id: user.id,
-        username: user.username,
-        walletAddress: user.walletAddress,
-        totalEarnings: user.totalEarnings,
-        tasksCompleted: user.tasksCompleted,
-      });
-    } catch (error) {
-      console.error("Login error:", error);
-      res.status(500).json({ error: "Login failed" });
+    if (!username || !password) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, "Username and password required", 400);
     }
-  });
 
-  app.get("/api/users/:id", async (req: Request, res: Response) => {
-    const user = await storage.getUser(req.params.id);
+    const sanitizedUsername = sanitizeString(username.toLowerCase(), 30);
+    const user = await storage.getUserByUsername(sanitizedUsername);
     if (!user) {
-      return res.status(404).json({ error: "User not found" });
+      // Use generic message to prevent username enumeration
+      throw new AppError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials", 401);
+    }
+
+    const validPassword = await bcrypt.compare(password, user.password);
+    if (!validPassword) {
+      throw new AppError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials", 401);
+    }
+
+    // Return user data without password
+    res.json({
+      id: user.id,
+      username: user.username,
+      walletAddress: user.walletAddress,
+      totalEarnings: user.totalEarnings,
+      tasksCompleted: user.tasksCompleted,
+    });
+  }));
+
+  app.get("/api/users/:id", rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const userId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "User ID");
+    const user = await storage.getUser(userId);
+    if (!user) {
+      throw new AppError(ErrorCode.NOT_FOUND, "User not found", 404);
     }
     // Never return password
     res.json({
@@ -154,303 +153,301 @@ export async function registerRoutes(
       totalEarnings: user.totalEarnings,
       tasksCompleted: user.tasksCompleted,
     });
-  });
+  }));
 
-  app.get("/api/users/:id/submissions", async (req: Request, res: Response) => {
-    const submissions = await storage.getSubmissionsByWorker(req.params.id);
+  app.get("/api/users/:id/submissions", rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const userId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "User ID");
+    const submissions = await storage.getSubmissionsByWorker(userId);
     res.json(submissions);
-  });
+  }));
 
-  app.get("/api/users/:id/payments", async (req: Request, res: Response) => {
-    const payments = await storage.getPaymentsByWorker(req.params.id);
+  app.get("/api/users/:id/payments", rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const userId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "User ID");
+    const payments = await storage.getPaymentsByWorker(userId);
     res.json(payments);
-  });
+  }));
 
   // ============== Tasks ==============
 
-  app.get("/api/tasks", async (_req: Request, res: Response) => {
+  app.get("/api/tasks", rateLimit("read"), asyncHandler(async (_req: Request, res: Response) => {
     const tasks = await storage.getAllTasks();
     res.json(tasks);
-  });
+  }));
 
-  app.get("/api/tasks/open", async (_req: Request, res: Response) => {
+  app.get("/api/tasks/open", rateLimit("read"), asyncHandler(async (_req: Request, res: Response) => {
     const tasks = await storage.getOpenTasks();
     res.json(tasks);
-  });
+  }));
 
-  app.get("/api/tasks/:id", async (req: Request, res: Response) => {
-    const task = await storage.getTask(req.params.id);
+  app.get("/api/tasks/:id", rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const taskId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "Task ID");
+    const task = await storage.getTask(taskId);
     if (!task) {
-      return res.status(404).json({ error: "Task not found" });
+      throw new AppError(ErrorCode.NOT_FOUND, "Task not found", 404);
     }
     res.json(task);
-  });
+  }));
 
-  app.get("/api/tasks/:id/submissions", async (req: Request, res: Response) => {
-    const submissions = await storage.getSubmissionsByTask(req.params.id);
+  app.get("/api/tasks/:id/submissions", rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const taskId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "Task ID");
+    const submissions = await storage.getSubmissionsByTask(taskId);
     res.json(submissions);
-  });
+  }));
 
   // Create task - Admin only (Claude as employer)
-  app.post("/api/tasks", requireAdminAuth, async (req: Request, res: Response) => {
-    try {
-      const parsed = createTaskRequestSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({ error: parsed.error.errors });
-      }
+  app.post("/api/tasks", requireAdminAuth, rateLimit("write"), asyncHandler(async (req: Request, res: Response) => {
+    const parsed = validateInput(createTaskRequestSchema, req.body, "Invalid task data");
 
-      // Validate reward amount
-      const rewardAmount = parseFloat(parsed.data.rewardSol);
-      if (rewardAmount > MAX_PAYMENT_AMOUNT_SOL) {
-        return res.status(400).json({
-          error: `Reward exceeds maximum allowed (${MAX_PAYMENT_AMOUNT_SOL} SOL)`,
-        });
-      }
-
-      const task = await storage.createTask({
-        title: parsed.data.title,
-        description: parsed.data.description,
-        taskType: parsed.data.taskType,
-        rewardSol: parsed.data.rewardSol,
-        verificationCriteria: parsed.data.verificationCriteria,
-        maxSubmissions: parsed.data.maxSubmissions,
-        deadline: parsed.data.deadline,
+    // Validate reward amount
+    const rewardAmount = validateSolAmount(parsed.rewardSol, MAX_PAYMENT_AMOUNT_SOL);
+    if (rewardAmount > MAX_PAYMENT_AMOUNT_SOL) {
+      return res.status(400).json({
+        error: `Reward exceeds maximum allowed (${MAX_PAYMENT_AMOUNT_SOL} SOL)`,
       });
-
-      res.status(201).json(task);
-    } catch (error) {
-      console.error("Create task error:", error);
-      res.status(500).json({ error: "Failed to create task" });
     }
-  });
+
+    const task = await storage.createTask({
+      title: sanitizeString(parsed.title, 200),
+      description: sanitizeString(parsed.description, 5000),
+      taskType: parsed.taskType,
+      rewardSol: parsed.rewardSol,
+      verificationCriteria: sanitizeString(parsed.verificationCriteria, 2000),
+      maxSubmissions: parsed.maxSubmissions,
+      deadline: parsed.deadline ? new Date(parsed.deadline) : undefined,
+    });
+
+    res.status(201).json(task);
+  }));
 
   // AI generates tasks based on project context - Admin only
-  app.post("/api/tasks/generate", requireAdminAuth, async (req: Request, res: Response) => {
-    try {
-      const { projectContext, budgetSol, taskCount } = req.body;
+  app.post("/api/tasks/generate", requireAdminAuth, rateLimit("write"), asyncHandler(async (req: Request, res: Response) => {
+    const { projectContext, budgetSol, taskCount } = req.body;
 
-      if (!projectContext || !budgetSol) {
-        return res.status(400).json({ error: "projectContext and budgetSol required" });
-      }
+    if (!projectContext || !budgetSol) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, "projectContext and budgetSol required", 400);
+    }
 
-      const budget = parseFloat(budgetSol);
-      if (isNaN(budget) || budget <= 0) {
-        return res.status(400).json({ error: "Invalid budget amount" });
-      }
+    const budget = validateSolAmount(budgetSol);
+    const sanitizedContext = sanitizeString(projectContext, 5000);
+    const count = Math.min(Math.max(parseInt(taskCount) || 5, 1), 20); // Limit to 1-20 tasks
 
-      const generatedTasks = await generateTasks(
-        projectContext,
-        budget,
-        taskCount || 5
+    const generatedTasks = await generateTasks(
+      sanitizedContext,
+      budget,
+      count
+    );
+
+    if (generatedTasks.length === 0) {
+      throw new AppError(
+        ErrorCode.EXTERNAL_SERVICE_ERROR,
+        "Failed to generate tasks - check ANTHROPIC_API_KEY",
+        500
       );
+    }
 
-      if (generatedTasks.length === 0) {
-        return res.status(500).json({
-          error: "Failed to generate tasks - check ANTHROPIC_API_KEY",
-        });
-      }
-
-      // Create tasks in storage with validation
-      const createdTasks = [];
-      for (const taskData of generatedTasks) {
-        const reward = parseFloat(taskData.rewardSol);
+    // Create tasks in storage with validation
+    const createdTasks = [];
+    for (const taskData of generatedTasks) {
+      try {
+        const reward = validateSolAmount(taskData.rewardSol, MAX_PAYMENT_AMOUNT_SOL);
         if (isNaN(reward) || reward <= 0 || reward > MAX_PAYMENT_AMOUNT_SOL) {
           continue; // Skip invalid tasks
         }
-
         const task = await storage.createTask({
-          title: taskData.title,
-          description: taskData.description,
+          title: sanitizeString(taskData.title, 200),
+          description: sanitizeString(taskData.description, 5000),
           taskType: taskData.taskType as "code" | "social" | "marketing" | "design" | "other",
           rewardSol: taskData.rewardSol,
-          verificationCriteria: taskData.verificationCriteria,
+          verificationCriteria: sanitizeString(taskData.verificationCriteria, 2000),
           maxSubmissions: 1,
           deadline: undefined,
         });
         createdTasks.push(task);
+      } catch (error) {
+        // Skip invalid tasks, log and continue
+        logError(error, { taskData });
+        continue;
       }
-
-      res.status(201).json({ generated: createdTasks.length, tasks: createdTasks });
-    } catch (error) {
-      console.error("Generate tasks error:", error);
-      res.status(500).json({ error: "Failed to generate tasks" });
     }
-  });
+
+    res.status(201).json({ generated: createdTasks.length, tasks: createdTasks });
+  }));
 
   // Claim/assign task to worker
-  app.post("/api/tasks/:id/claim", async (req: Request, res: Response) => {
-    try {
-      const { workerId } = req.body;
-      if (!workerId) {
-        return res.status(400).json({ error: "workerId required" });
-      }
-
-      // Verify worker exists
-      const worker = await storage.getUser(workerId);
-      if (!worker) {
-        return res.status(404).json({ error: "Worker not found" });
-      }
-
-      const task = await storage.getTask(req.params.id);
-      if (!task) {
-        return res.status(404).json({ error: "Task not found" });
-      }
-
-      if (task.status !== TaskStatus.OPEN) {
-        return res.status(400).json({ error: "Task is not open for claiming" });
-      }
-
-      await storage.assignTask(req.params.id, workerId);
-      const updatedTask = await storage.getTask(req.params.id);
-
-      res.json(updatedTask);
-    } catch (error) {
-      console.error("Claim task error:", error);
-      res.status(500).json({ error: "Failed to claim task" });
+  app.post("/api/tasks/:id/claim", requireWorkerAuth, rateLimit("write"), asyncHandler(async (req: Request, res: Response) => {
+    const { workerId } = req.body;
+    if (!workerId) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, "workerId required", 400);
     }
-  });
+
+    const taskId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "Task ID");
+    const validatedWorkerId = validateId(workerId, "Worker ID");
+
+    // Verify worker exists
+    const worker = await storage.getUser(validatedWorkerId);
+    if (!worker) {
+      throw new AppError(ErrorCode.NOT_FOUND, "Worker not found", 404);
+    }
+
+    const task = await storage.getTask(taskId);
+    if (!task) {
+      throw new AppError(ErrorCode.NOT_FOUND, "Task not found", 404);
+    }
+
+    if (task.status !== TaskStatus.OPEN) {
+      throw new AppError(ErrorCode.INVALID_STATE, "Task is not open for claiming", 400);
+    }
+
+    await storage.assignTask(taskId, validatedWorkerId);
+    const updatedTask = await storage.getTask(taskId);
+
+    res.json(updatedTask);
+  }));
 
   // ============== Submissions ==============
 
-  app.post("/api/submissions", async (req: Request, res: Response) => {
-    try {
-      const parsed = submitProofRequestSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({ error: parsed.error.errors });
-      }
+  app.post("/api/submissions", requireWorkerAuth, rateLimit("write"), asyncHandler(async (req: Request, res: Response) => {
+    const parsed = validateInput(submitProofRequestSchema, req.body, "Invalid submission data");
 
-      // Verify worker exists
-      const worker = await storage.getUser(parsed.data.workerId);
-      if (!worker) {
-        return res.status(404).json({ error: "Worker not found" });
-      }
+    const taskId = validateId(parsed.taskId, "Task ID");
+    const workerId = validateId(parsed.workerId, "Worker ID");
 
-      const task = await storage.getTask(parsed.data.taskId);
-      if (!task) {
-        return res.status(404).json({ error: "Task not found" });
-      }
-
-      if (task.status === TaskStatus.COMPLETED || task.status === TaskStatus.CANCELLED) {
-        return res.status(400).json({ error: "Task is closed" });
-      }
-
-      // Check if max submissions reached
-      if (task.maxSubmissions && (task.currentSubmissions || 0) >= task.maxSubmissions) {
-        return res.status(400).json({ error: "Maximum submissions reached for this task" });
-      }
-
-      const submission = await storage.createSubmission({
-        taskId: parsed.data.taskId,
-        workerId: parsed.data.workerId,
-        proofType: parsed.data.proofType,
-        proofData: parsed.data.proofData,
-        proofDescription: parsed.data.proofDescription,
-      });
-
-      await storage.incrementTaskSubmissions(task.id);
-
-      res.status(201).json(submission);
-    } catch (error) {
-      console.error("Create submission error:", error);
-      res.status(500).json({ error: "Failed to create submission" });
+    // Verify worker exists
+    const worker = await storage.getUser(workerId);
+    if (!worker) {
+      throw new AppError(ErrorCode.NOT_FOUND, "Worker not found", 404);
     }
-  });
 
-  app.get("/api/submissions/:id", async (req: Request, res: Response) => {
-    const submission = await storage.getSubmission(req.params.id);
+    const task = await storage.getTask(taskId);
+    if (!task) {
+      throw new AppError(ErrorCode.NOT_FOUND, "Task not found", 404);
+    }
+
+    if (task.status === TaskStatus.COMPLETED || task.status === TaskStatus.CANCELLED) {
+      throw new AppError(ErrorCode.INVALID_STATE, "Task is closed", 400);
+    }
+
+    // Check if max submissions reached
+    if (task.maxSubmissions && (task.currentSubmissions || 0) >= task.maxSubmissions) {
+      throw new AppError(ErrorCode.INVALID_STATE, "Maximum submissions reached for this task", 400);
+    }
+
+    // Sanitize proof data (but preserve base64 for images)
+    const sanitizedProofData = parsed.proofType === "image" 
+      ? parsed.proofData 
+      : sanitizeString(parsed.proofData, 50000);
+
+    const submission = await storage.createSubmission({
+      taskId,
+      workerId,
+      proofType: parsed.proofType,
+      proofData: sanitizedProofData,
+      proofDescription: parsed.proofDescription ? sanitizeString(parsed.proofDescription, 1000) : undefined,
+    });
+
+    await storage.incrementTaskSubmissions(task.id);
+
+    res.status(201).json(submission);
+  }));
+
+  app.get("/api/submissions/:id", rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const submissionId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "Submission ID");
+    const submission = await storage.getSubmission(submissionId);
     if (!submission) {
-      return res.status(404).json({ error: "Submission not found" });
+      throw new AppError(ErrorCode.NOT_FOUND, "Submission not found", 404);
     }
     res.json(submission);
-  });
+  }));
 
-  app.get("/api/submissions/pending", requireAdminAuth, async (_req: Request, res: Response) => {
+  app.get("/api/submissions/pending", requireAdminAuth, rateLimit("read"), asyncHandler(async (_req: Request, res: Response) => {
     const submissions = await storage.getPendingSubmissions();
     res.json(submissions);
-  });
+  }));
 
   // ============== Verification - Admin Only ==============
 
   // Verify a submission using Claude
-  app.post("/api/submissions/:id/verify", requireAdminAuth, async (req: Request, res: Response) => {
-    try {
-      const submission = await storage.getSubmission(req.params.id);
-      if (!submission) {
-        return res.status(404).json({ error: "Submission not found" });
-      }
+  app.post("/api/submissions/:id/verify", requireAdminAuth, rateLimit("write"), asyncHandler(async (req: Request, res: Response) => {
+    const submissionId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "Submission ID");
+    const submission = await storage.getSubmission(submissionId);
+    if (!submission) {
+      throw new AppError(ErrorCode.NOT_FOUND, "Submission not found", 404);
+    }
 
-      if (submission.status !== SubmissionStatus.PENDING) {
-        return res.status(400).json({ error: "Submission already verified" });
-      }
+    if (submission.status !== SubmissionStatus.PENDING) {
+      throw new AppError(ErrorCode.INVALID_STATE, "Submission already verified", 400);
+    }
 
-      const task = await storage.getTask(submission.taskId);
-      if (!task) {
-        return res.status(404).json({ error: "Task not found" });
-      }
+    const task = await storage.getTask(submission.taskId);
+    if (!task) {
+      throw new AppError(ErrorCode.NOT_FOUND, "Task not found", 404);
+    }
 
-      // Call Claude for verification
-      const result = await verifySubmission(
-        task,
-        submission.proofType,
-        submission.proofData,
-        submission.proofDescription || undefined
-      );
+    // Call Claude for verification (now throws AppError on failure)
+    const result = await verifySubmission(
+      task,
+      submission.proofType,
+      submission.proofData,
+      submission.proofDescription || undefined
+    );
 
-      // Check if verification actually succeeded (not just returned false)
-      if (result.reasoning.startsWith("Verification failed:")) {
-        return res.status(500).json({
-          error: "Verification service error",
-          details: result.reasoning,
+    // Check if verification actually succeeded (not just returned false)
+    if (result.reasoning.startsWith("Verification failed:")) {
+      return res.status(500).json({
+        error: "Verification service error",
+        details: result.reasoning,
+      });
+    }
+
+    // Update submission status
+    const newStatus = result.approved ? SubmissionStatus.APPROVED : SubmissionStatus.REJECTED;
+    await storage.updateSubmissionStatus(
+      submission.id,
+      newStatus,
+      result.reasoning,
+      result.score.toString()
+    );
+
+    // If approved, create payment
+    if (result.approved) {
+      const worker = await storage.getUser(submission.workerId);
+      if (worker?.walletAddress) {
+        await storage.createPayment({
+          submissionId: submission.id,
+          taskId: task.id,
+          workerId: submission.workerId,
+          walletAddress: worker.walletAddress,
+          amountSol: task.rewardSol,
         });
       }
 
-      // Update submission status
-      const newStatus = result.approved ? SubmissionStatus.APPROVED : SubmissionStatus.REJECTED;
-      await storage.updateSubmissionStatus(
-        submission.id,
-        newStatus,
-        result.reasoning,
-        result.score.toString()
-      );
-
-      // If approved, create payment
-      if (result.approved) {
-        const worker = await storage.getUser(submission.workerId);
-        if (worker?.walletAddress) {
-          await storage.createPayment({
-            submissionId: submission.id,
-            taskId: task.id,
-            workerId: submission.workerId,
-            walletAddress: worker.walletAddress,
-            amountSol: task.rewardSol,
-          });
-        }
-
-        // Update task status
-        await storage.updateTaskStatus(task.id, TaskStatus.COMPLETED);
-      }
-
-      const updatedSubmission = await storage.getSubmission(submission.id);
-
-      res.json({
-        submission: updatedSubmission,
-        verification: result,
-      });
-    } catch (error) {
-      console.error("Verification error:", error);
-      res.status(500).json({ error: "Verification failed" });
+      // Update task status
+      await storage.updateTaskStatus(task.id, TaskStatus.COMPLETED);
     }
-  });
+
+    const updatedSubmission = await storage.getSubmission(submission.id);
+
+    res.json({
+      submission: updatedSubmission,
+      verification: result,
+    });
+  }));
 
   // Batch verify all pending submissions - Admin only
-  app.post("/api/verify/batch", requireAdminAuth, async (_req: Request, res: Response) => {
-    try {
-      const pendingSubmissions = await storage.getPendingSubmissions();
-      const results = [];
+  app.post("/api/verify/batch", requireAdminAuth, rateLimit("write"), asyncHandler(async (_req: Request, res: Response) => {
+    const pendingSubmissions = await storage.getPendingSubmissions();
+    const results = [];
 
-      for (const submission of pendingSubmissions) {
+    for (const submission of pendingSubmissions) {
+      try {
         const task = await storage.getTask(submission.taskId);
-        if (!task) continue;
+        if (!task) {
+          results.push({
+            submissionId: submission.id,
+            error: "Task not found",
+          });
+          continue;
+        }
 
         const result = await verifySubmission(
           task,
@@ -459,8 +456,8 @@ export async function registerRoutes(
           submission.proofDescription || undefined
         );
 
-        // Skip if verification service failed
-        if (result.reasoning.startsWith("Verification failed:")) {
+         // Skip if verification service failed
+         if (result.reasoning.startsWith("Verification failed:")) {
           results.push({
             submissionId: submission.id,
             error: "Verification service error",
@@ -495,69 +492,78 @@ export async function registerRoutes(
           approved: result.approved,
           score: result.score,
         });
+      } catch (error) {
+        // Log error but continue processing other submissions
+        logError(error, { submissionId: submission.id });
+        results.push({
+          submissionId: submission.id,
+          error: error instanceof AppError ? error.message : "Verification failed",
+        });
       }
-
-      res.json({ processed: results.length, results });
-    } catch (error) {
-      console.error("Batch verification error:", error);
-      res.status(500).json({ error: "Batch verification failed" });
     }
-  });
+
+    res.json({ processed: results.length, results });
+  }));
 
   // ============== Payments - Admin Only ==============
 
-  app.get("/api/payments", requireAdminAuth, async (_req: Request, res: Response) => {
+  app.get("/api/payments", requireAdminAuth, rateLimit("read"), asyncHandler(async (_req: Request, res: Response) => {
     const payments = await storage.getPendingPayments();
     res.json(payments);
-  });
+  }));
 
-  app.get("/api/payments/:id", requireAdminAuth, async (req: Request, res: Response) => {
-    const payment = await storage.getPayment(req.params.id);
+  app.get("/api/payments/:id", requireAdminAuth, rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const paymentId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "Payment ID");
+    const payment = await storage.getPayment(paymentId);
     if (!payment) {
-      return res.status(404).json({ error: "Payment not found" });
+      throw new AppError(ErrorCode.NOT_FOUND, "Payment not found", 404);
     }
     res.json(payment);
-  });
+  }));
 
   // Process a pending payment - Admin only
-  app.post("/api/payments/:id/process", requireAdminAuth, async (req: Request, res: Response) => {
+  app.post("/api/payments/:id/process", requireAdminAuth, rateLimit("payment"), asyncHandler(async (req: Request, res: Response) => {
+    const paymentId = validateId(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, "Payment ID");
+    const payment = await storage.getPayment(paymentId);
+    if (!payment) {
+      throw new AppError(ErrorCode.NOT_FOUND, "Payment not found", 404);
+    }
+
+    if (payment.status !== PaymentStatus.PENDING) {
+      throw new AppError(ErrorCode.INVALID_STATE, "Payment already processed", 400);
+    }
+
+    // Validate payment amount
+    const amount = validateSolAmount(payment.amountSol, MAX_PAYMENT_AMOUNT_SOL);
+
+    // Validate payment amount
+    if (isNaN(amount) || amount <= 0) {
+      return res.status(400).json({ error: "Invalid payment amount" });
+    }
+
+    if (amount > MAX_PAYMENT_AMOUNT_SOL) {
+      return res.status(400).json({
+        error: `Payment amount exceeds maximum (${MAX_PAYMENT_AMOUNT_SOL} SOL)`,
+      });
+    }
+
+    // Validate wallet address
     try {
-      const payment = await storage.getPayment(req.params.id);
-      if (!payment) {
-        return res.status(404).json({ error: "Payment not found" });
-      }
+      validateWalletAddress(payment.walletAddress);
+    } catch (error) {
+      await storage.updatePaymentStatus(
+        payment.id,
+        PaymentStatus.FAILED,
+        undefined,
+        "Invalid wallet address"
+      );
+      throw new AppError(ErrorCode.VALIDATION_ERROR, "Invalid wallet address", 400);
+    }
 
-      if (payment.status !== PaymentStatus.PENDING) {
-        return res.status(400).json({ error: "Payment already processed" });
-      }
+    // Update to processing to prevent double processing
+    await storage.updatePaymentStatus(payment.id, PaymentStatus.PROCESSING);
 
-      const amount = parseFloat(payment.amountSol);
-
-      // Validate payment amount
-      if (isNaN(amount) || amount <= 0) {
-        return res.status(400).json({ error: "Invalid payment amount" });
-      }
-
-      if (amount > MAX_PAYMENT_AMOUNT_SOL) {
-        return res.status(400).json({
-          error: `Payment amount exceeds maximum (${MAX_PAYMENT_AMOUNT_SOL} SOL)`,
-        });
-      }
-
-      // Validate wallet address
-      if (!isValidWalletAddress(payment.walletAddress)) {
-        await storage.updatePaymentStatus(
-          payment.id,
-          PaymentStatus.FAILED,
-          undefined,
-          "Invalid wallet address"
-        );
-        return res.status(400).json({ error: "Invalid wallet address" });
-      }
-
-      // Update to processing
-      await storage.updatePaymentStatus(payment.id, PaymentStatus.PROCESSING);
-
+    try {
       // Send SOL transaction
       const result = await sendPayment(payment.walletAddress, amount);
 
@@ -571,7 +577,7 @@ export async function registerRoutes(
             undefined,
             "Transaction not confirmed"
           );
-          return res.status(500).json({ error: "Transaction not confirmed" });
+          throw new AppError(ErrorCode.PAYMENT_FAILED, "Transaction not confirmed", 500);
         }
 
         await storage.updatePaymentStatus(
@@ -582,42 +588,58 @@ export async function registerRoutes(
         await storage.updateUserEarnings(payment.workerId, payment.amountSol);
         await storage.addToPaidOut(payment.amountSol);
 
+        const updatedPayment = await storage.getPayment(payment.id);
         res.json({
           success: true,
           signature: result.signature,
-          payment: await storage.getPayment(payment.id),
+          payment: updatedPayment,
         });
       } else {
         await storage.updatePaymentStatus(
           payment.id,
           PaymentStatus.FAILED,
           undefined,
-          result.error
+          result.error || "Payment failed"
         );
 
-        res.status(500).json({
-          success: false,
-          error: result.error,
-          payment: await storage.getPayment(payment.id),
-        });
+        const updatedPayment = await storage.getPayment(payment.id);
+        throw new AppError(
+          ErrorCode.PAYMENT_FAILED,
+          result.error || "Payment failed",
+          500,
+          { payment: updatedPayment }
+        );
       }
     } catch (error) {
-      console.error("Process payment error:", error);
-      res.status(500).json({ error: "Payment processing failed" });
+      // If it's already an AppError, rethrow it
+      if (error instanceof AppError) {
+        throw error;
+      }
+      
+      // Otherwise, wrap and throw
+      logError(error, { paymentId: payment.id });
+      await storage.updatePaymentStatus(
+        payment.id,
+        PaymentStatus.FAILED,
+        undefined,
+        error instanceof Error ? error.message : "Unknown error"
+      );
+      throw new AppError(ErrorCode.PAYMENT_FAILED, "Payment processing failed", 500);
     }
-  });
+  }));
 
   // Process all pending payments - Admin only
-  app.post("/api/payments/process-all", requireAdminAuth, async (_req: Request, res: Response) => {
-    try {
-      const pendingPayments = await storage.getPendingPayments();
-      const results = [];
+  app.post("/api/payments/process-all", requireAdminAuth, rateLimit("payment"), asyncHandler(async (_req: Request, res: Response) => {
+    const pendingPayments = await storage.getPendingPayments();
+    const results = [];
 
-      for (const payment of pendingPayments) {
-        const amount = parseFloat(payment.amountSol);
-
-        // Skip invalid payments
-        if (isNaN(amount) || amount <= 0 || amount > MAX_PAYMENT_AMOUNT_SOL) {
+    for (const payment of pendingPayments) {
+      try {
+        // Validate payment amount
+        let amount: number;
+        try {
+          amount = validateSolAmount(payment.amountSol, MAX_PAYMENT_AMOUNT_SOL);
+        } catch (error) {
           await storage.updatePaymentStatus(
             payment.id,
             PaymentStatus.FAILED,
@@ -632,7 +654,10 @@ export async function registerRoutes(
           continue;
         }
 
-        if (!isValidWalletAddress(payment.walletAddress)) {
+        // Validate wallet address
+        try {
+          validateWalletAddress(payment.walletAddress);
+        } catch (error) {
           await storage.updatePaymentStatus(
             payment.id,
             PaymentStatus.FAILED,
@@ -664,7 +689,7 @@ export async function registerRoutes(
             payment.id,
             PaymentStatus.FAILED,
             undefined,
-            result.error
+            result.error || "Payment failed"
           );
         }
 
@@ -674,35 +699,57 @@ export async function registerRoutes(
           signature: result.signature,
           error: result.error,
         });
+      } catch (error) {
+        // Log error but continue processing other payments
+        logError(error, { paymentId: payment.id });
+        await storage.updatePaymentStatus(
+          payment.id,
+          PaymentStatus.FAILED,
+          undefined,
+          error instanceof Error ? error.message : "Unknown error"
+        );
+        results.push({
+          paymentId: payment.id,
+          success: false,
+          error: error instanceof Error ? error.message : "Unknown error",
+        });
       }
-
-      res.json({ processed: results.length, results });
-    } catch (error) {
-      console.error("Process all payments error:", error);
-      res.status(500).json({ error: "Batch payment processing failed" });
     }
-  });
+
+    res.json({ processed: results.length, results });
+  }));
 
   // Verify a transaction - Public endpoint
-  app.get("/api/payments/verify/:signature", async (req: Request, res: Response) => {
-    try {
-      const result = await verifyTransaction(req.params.signature);
-      res.json(result);
-    } catch (error) {
-      console.error("Verify transaction error:", error);
-      res.status(500).json({ error: "Failed to verify transaction" });
+  app.get("/api/payments/verify/:signature", rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const signatureParam = Array.isArray(req.params.signature) ? req.params.signature[0] : req.params.signature;
+    const signature = signatureParam.trim();
+    if (!signature || signature.length < 64) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, "Invalid transaction signature format", 400);
     }
-  });
+    
+    const result = await verifyTransaction(signature);
+    res.json(result);
+  }));
 
   // ============== Budget / Creator Rewards - Admin Only ==============
 
-  app.get("/api/budget", requireAdminAuth, async (_req: Request, res: Response) => {
+  app.get("/api/budget", requireAdminAuth, rateLimit("read"), asyncHandler(async (_req: Request, res: Response) => {
     const budget = await storage.getBudget();
     const employerAddress = getEmployerAddress();
     let solanaBalance = 0;
 
     if (employerAddress) {
-      solanaBalance = await getBalance(employerAddress);
+      try {
+        solanaBalance = await getBalance(employerAddress);
+      } catch (error) {
+        // If it's a validation error, throw it
+        if (error instanceof AppError && error.code === ErrorCode.VALIDATION_ERROR) {
+          throw error;
+        }
+        // For network/RPC errors, default to 0 for graceful degradation
+        logError(error, { context: "getBalance for budget endpoint" });
+        solanaBalance = 0;
+      }
     }
 
     res.json({
@@ -710,83 +757,67 @@ export async function registerRoutes(
       solanaBalance,
       employerAddress,
     });
-  });
+  }));
 
-  app.get("/api/budget/creator-rewards", requireAdminAuth, async (req: Request, res: Response) => {
-    try {
-      const walletAddress = req.query.wallet as string || getEmployerAddress();
-      if (!walletAddress) {
-        return res.status(400).json({ error: "Wallet address required" });
-      }
-
-      if (!isValidWalletAddress(walletAddress)) {
-        return res.status(400).json({ error: "Invalid wallet address" });
-      }
-
-      const rewards = await getCreatorRewards(walletAddress);
-      res.json(rewards);
-    } catch (error) {
-      console.error("Get creator rewards error:", error);
-      res.status(500).json({ error: "Failed to get creator rewards" });
+  app.get("/api/budget/creator-rewards", requireAdminAuth, rateLimit("read"), asyncHandler(async (req: Request, res: Response) => {
+    const walletAddress = (req.query.wallet as string) || getEmployerAddress();
+    if (!walletAddress) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, "Wallet address required", 400);
     }
-  });
 
-  app.post("/api/budget/claim-rewards", requireAdminAuth, async (req: Request, res: Response) => {
-    try {
-      const walletAddress = req.body.wallet || getEmployerAddress();
-      if (!walletAddress) {
-        return res.status(400).json({ error: "Wallet address required" });
-      }
-
-      if (!isValidWalletAddress(walletAddress)) {
-        return res.status(400).json({ error: "Invalid wallet address" });
-      }
-
-      const result = await claimCreatorRewards(walletAddress);
-
-      if (result.success && result.amountClaimed) {
-        // Get current balance and add claimed amount
-        const currentBudget = await storage.getBudget();
-        const currentBalance = parseFloat(currentBudget?.balanceSol || "0");
-        const newBalance = currentBalance + result.amountClaimed;
-        await storage.updateBudget(newBalance.toString(), walletAddress);
-      }
-
-      res.json(result);
-    } catch (error) {
-      console.error("Claim rewards error:", error);
-      res.status(500).json({ error: "Failed to claim rewards" });
+    const validatedAddress = validateWalletAddress(walletAddress);
+    const rewards = await getCreatorRewards(validatedAddress);
+    
+    if (!rewards) {
+      throw new AppError(ErrorCode.EXTERNAL_SERVICE_ERROR, "Failed to get creator rewards", 503);
     }
-  });
+    
+    res.json(rewards);
+  }));
 
-  app.get("/api/budget/analyze", requireAdminAuth, async (_req: Request, res: Response) => {
-    try {
-      const budget = await storage.getBudget();
-      const pendingPayments = await storage.getPendingPayments();
-      const allTasks = await storage.getAllTasks();
-      const completedTasks = allTasks.filter((t) => t.status === TaskStatus.COMPLETED);
-
-      const pendingTotal = pendingPayments.reduce(
-        (sum, p) => sum + parseFloat(p.amountSol),
-        0
-      );
-
-      const analysis = await analyzeBudget(
-        parseFloat(budget?.balanceSol || "0"),
-        pendingTotal,
-        completedTasks.length
-      );
-
-      res.json(analysis);
-    } catch (error) {
-      console.error("Budget analysis error:", error);
-      res.status(500).json({ error: "Failed to analyze budget" });
+  app.post("/api/budget/claim-rewards", requireAdminAuth, rateLimit("write"), asyncHandler(async (req: Request, res: Response) => {
+    const walletAddress = req.body.wallet || getEmployerAddress();
+    if (!walletAddress) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, "Wallet address required", 400);
     }
-  });
+
+    const validatedAddress = validateWalletAddress(walletAddress);
+    const result = await claimCreatorRewards(validatedAddress);
+
+    if (result.success && result.amountClaimed) {
+      // Get current balance and add claimed amount
+      const currentBudget = await storage.getBudget();
+      const currentBalance = parseFloat(currentBudget?.balanceSol || "0");
+      const newBalance = currentBalance + result.amountClaimed;
+      await storage.updateBudget(newBalance.toString(), validatedAddress);
+    }
+
+    res.json(result);
+  }));
+
+  app.get("/api/budget/analyze", requireAdminAuth, rateLimit("read"), asyncHandler(async (_req: Request, res: Response) => {
+    const budget = await storage.getBudget();
+    const pendingPayments = await storage.getPendingPayments();
+    const allTasks = await storage.getAllTasks();
+    const completedTasks = allTasks.filter((t) => t.status === TaskStatus.COMPLETED);
+
+    const pendingTotal = pendingPayments.reduce(
+      (sum, p) => sum + parseFloat(p.amountSol),
+      0
+    );
+
+    const analysis = await analyzeBudget(
+      parseFloat(budget?.balanceSol || "0"),
+      pendingTotal,
+      completedTasks.length
+    );
+
+    res.json(analysis);
+  }));
 
   // ============== Stats - Public ==============
 
-  app.get("/api/stats", async (_req: Request, res: Response) => {
+  app.get("/api/stats", rateLimit("read"), asyncHandler(async (_req: Request, res: Response) => {
     const allTasks = await storage.getAllTasks();
     const allUsers = await storage.getAllUsers();
 
@@ -809,6 +840,15 @@ export async function registerRoutes(
         total: allUsers.length,
       },
     });
+  }));
+
+  // Global error handler for async routes
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    logError(err);
+    const errorResponse = createErrorResponse(err);
+    const statusCode = err instanceof AppError ? err.statusCode : 500;
+    
+    res.status(statusCode).json(errorResponse);
   });
 
   return httpServer;
